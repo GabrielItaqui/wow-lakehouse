@@ -6,6 +6,11 @@ resources:
     pipeline_wow:
       name: pipeline_wow
       max_concurrent_runs: 1
+      description: "Pipeline de Mítica+ da Raider.IO: API → landing → bronze → silver → gold, regiões us e eu."
+      schedule:
+        quartz_cron_expression: "0 0 6 * * ?"
+        timezone_id: "America/Sao_Paulo"
+        pause_status: "PAUSED"
 
       parameters:
         - name: temporada

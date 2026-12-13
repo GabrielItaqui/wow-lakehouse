@@ -12,6 +12,29 @@ Projeto final da trilha Engenheiro de Dados Pleno.
 
 ---
 
+## Checklist dos requisitos do projeto
+
+Onde cada requisito do projeto final está implementado:
+
+| Requisito | Onde está |
+|---|---|
+| API pública com uma pergunta de negócio | Raider.IO, sem chave. Pergunta acima. |
+| Unity Catalog com schemas bronze, silver e gold e volume landing | `notebooks/00_setup.ipynb`, célula 1 |
+| Extração para a landing, em pastas, conferida contra a API | `notebooks/01_extracao.ipynb`, células 3 (três regras por dungeon) e 5 (conferência da landing) |
+| Bronze parametrizada | `notebooks/02_bronze.ipynb`, célula 1 (widget `regiao`) |
+| Bronze conferida contra os arquivos da landing | `notebooks/02_bronze.ipynb`, célula 3 |
+| Silver com contrato: schema explícito no `CREATE TABLE`, tipos e comentário em cada coluna | `notebooks/03_silver.ipynb`, células 2 e 3 |
+| `GRANT` definido | `notebooks/03_silver.ipynb`, célula 4, e `notebooks/04_gold.ipynb`, célula 4 |
+| Escopo descrito com contagem de linhas | Seção [Silver](#silver-03_silver) deste README, e as contagens antes e depois impressas em `03_silver`, células 6 e 7 |
+| Data quality com regras escritas (chave não nula, chave sem repetição, valor em intervalo plausível) | `notebooks/03_silver.ipynb`: `CHECK constraints` nas células 2 e 3 e conferência antes de gravar nas células 5 a 7 |
+| Método de gravação escolhido e justificado | Seção [Métodos de gravação](#métodos-de-gravação-por-camada) |
+| Pelo menos 2 tabelas Gold em SQL, com `CREATE TABLE` e `COMMENT` | `notebooks/04_gold.ipynb`, células 1 e 2 |
+| Job descrito em `databricks.yml`, parametrizado e rodando | `databricks.yml` e a seção [Evidências de execução](#evidências-de-execução) |
+| Nenhuma chave ou segredo no repositório | A API não usa chave; a autenticação do Databricks fica no perfil local da CLI |
+| README com o que é o projeto e como rodar | Este arquivo, seção [Como rodar](#como-rodar) |
+
+---
+
 ## Fonte dos dados
 
 - **API:** [Raider.IO API v1](https://raider.io/api), pública e **sem chave de acesso**.
@@ -108,19 +131,24 @@ Duas tabelas com **schema explícito** no `CREATE TABLE`, **comentário em cada 
 - Corridas: insere as novas e só atualiza as que mudaram de posição ou de pontuação no ranking.
 - Participantes: só insere, porque os dados de um jogador numa corrida passada não mudam.
 
-**Data quality** (se qualquer regra falhar, nada é gravado):
+**Data quality.** As regras são aplicadas em duas camadas de proteção:
 
-| Regra | Corridas | Participantes |
-|---|---|---|
-| Chave primária não nula | ✔ | ✔ |
-| Chave primária sem repetição | ✔ | ✔ |
-| Região conhecida (`us` ou `eu`) | ✔ | ✔ |
-| Nível da chave entre 2 e 40 | ✔ | |
-| Posição entre 1 e 100 | ✔ | |
-| Tempo maior que zero | ✔ | |
-| Função conhecida (`tank`, `healer`, `dps`) | | ✔ |
-| Vaga entre 0 e 4 | | ✔ |
-| Exatamente 5 jogadores por corrida | | ✔ |
+1. **Conferência antes de gravar** (Python, `03_silver`, células 5 a 7): conta as violações de cada regra e, se houver qualquer uma, interrompe a execução antes do MERGE. Nada é gravado.
+2. **Regras no contrato da tabela** (`NOT NULL` e `CHECK constraints` do Delta, células 2 e 3): o próprio banco recusa qualquer gravação que quebre a regra, venha de onde vier. As regras ficam visíveis no Catálogo.
+
+| Regra | Corridas | Participantes | Onde é garantida |
+|---|---|---|---|
+| Chave primária não nula | ✔ | ✔ | conferência + `NOT NULL` |
+| Chave primária sem repetição | ✔ | ✔ | conferência + deduplicação + MERGE pela chave |
+| Região conhecida (`us` ou `eu`) | ✔ | ✔ | conferência + `CHECK` |
+| Nível da chave entre 2 e 40 | ✔ | | conferência + `CHECK` |
+| Posição entre 1 e 100 | ✔ | | conferência + `CHECK` |
+| Tempo maior que zero | ✔ | | conferência + `CHECK` |
+| Função conhecida (`tank`, `healer`, `dps`) | | ✔ | conferência + `CHECK` |
+| Vaga entre 0 e 4 | | ✔ | conferência + `CHECK` |
+| Exatamente 5 jogadores por corrida | | ✔ | conferência |
+
+A unicidade da chave não pode ser um `CHECK`, porque a `PRIMARY KEY` do Unity Catalog é informativa. Ela é garantida pela deduplicação (uma linha por chave, a mais recente) e pelo `MERGE`, que usa a chave no `ON`.
 
 A lógica comum (remover duplicatas, conferir qualidade, gravar com MERGE) está em três funções reutilizáveis, escritas uma vez só.
 
@@ -134,6 +162,19 @@ Recriadas do zero a cada execução com `CREATE OR REPLACE TABLE ... AS SELECT`,
 | `gold.especializacoes_por_regiao` | especialização × região | Quais especializações dominam? Vagas, corridas, % das corridas e ranking dentro da função. |
 
 As duas regiões ficam **lado a lado, nunca somadas**. **Conferência:** por região, cada Gold soma o mesmo que a Silver (800 corridas e 4.000 vagas). Se não bater, a execução para com `raise_error`.
+
+---
+
+## Métodos de gravação por camada
+
+Cada camada usa o método de gravação que combina com o papel dela:
+
+| Camada | Método | Por quê |
+|---|---|---|
+| Landing | Sobrescrita de arquivo com **nome fixo** (`pagina=NN.json`) | Rodar de novo substitui os mesmos arquivos em vez de criar cópias. A extração é idempotente. |
+| Bronze | **Append com memória** (Auto Loader + checkpoint) | Só lê arquivos que ainda não leu. Guarda o histórico do que chegou sem duplicar. Um `append` comum duplicaria tudo a cada execução; um `overwrite` apagaria o histórico. |
+| Silver | **MERGE** (upsert) pela chave primária | Insere o que é novo e só atualiza o que mudou. Rodar de novo sem mudanças não mexe em nenhuma linha. |
+| Gold | **Overwrite** (`CREATE OR REPLACE TABLE ... AS SELECT`) | Tabelas pequenas, derivadas da Silver: recalcular do zero é barato e garante que o resumo reflete a Silver atual. A tabela nunca fica inexistente no meio da troca. |
 
 ---
 
@@ -174,6 +215,7 @@ setup
 - As extrações rodam em sequência, para não dobrar as chamadas à API e tomar 429.
 - As Silver rodam em sequência, porque as duas fazem MERGE nas mesmas tabelas.
 - `max_concurrent_runs: 1`: duas execuções nunca rodam ao mesmo tempo.
+- **Agendamento diário** às 6h (horário de Brasília), declarado no arquivo e **pausado**: para ativar, basta mudar `pause_status` para `UNPAUSED` e publicar de novo.
 
 ### Parâmetros
 
@@ -218,6 +260,35 @@ databricks bundle run pipeline_wow -p wow --params extrair=nao
 **Deu certo se** o terminal terminar com `TERMINATED SUCCESS` e o Job `[dev <seu_usuario>] pipeline_wow` mostrar as 8 tasks em verde. Uma execução completa leva cerca de 4 minutos.
 
 Rodar de novo é seguro: a landing é sobrescrita com nomes fixos, a Bronze só lê arquivos novos, os MERGEs só mexem no que mudou e a Gold é recalculada.
+
+---
+
+## Evidências de execução
+
+Saída real do `databricks bundle run` em 13/12/2026, com a extração chamando a API (`extrair=sim`):
+
+```
+"[dev itaquigabriel] pipeline_wow" QUEUED              16:17:46
+"[dev itaquigabriel] pipeline_wow" RUNNING             16:17:58
+"[dev itaquigabriel] pipeline_wow" TERMINATED SUCCESS  16:21:58
+Tasks: setup, extracao_us, bronze_us, silver_us,
+       extracao_eu, bronze_eu, silver_eu, gold
+```
+
+Resultado das conferências em cada camada, por região:
+
+| Conferência | `us` | `eu` |
+|---|---|---|
+| Landing: dungeons × arquivos | 8 × 5 | 8 × 5 |
+| Corridas baixadas e aprovadas nas três regras | 800 | 800 |
+| Bronze: linhas = arquivos da landing | 40 = 40 | 40 = 40 |
+| Bronze: corridas = 20 × páginas | 800 | 800 |
+| Silver `corridas`: antes / depois da deduplicação | 800 / 800 | 800 / 800 |
+| Silver `participantes`: antes / depois da deduplicação | 4.000 / 4.000 | 4.000 / 4.000 |
+| Jogadores anônimos mantidos | 0 | 100 |
+| Violações de data quality | 0 | 0 |
+| Gold × Silver (corridas e vagas) | ok | ok |
+| MERGE numa segunda execução sem mudanças | 0 linhas | 0 linhas |
 
 ---
 
