@@ -1,0 +1,79 @@
+bundle:
+  name: wow-lakehouse
+
+resources:
+  jobs:
+    pipeline_wow:
+      name: pipeline_wow
+      max_concurrent_runs: 1
+
+      parameters:
+        - name: temporada
+          default: "season-mn-2"
+        - name: extrair
+          default: "sim"
+
+      tasks:
+        - task_key: setup
+          notebook_task:
+            notebook_path: ./notebooks/00_setup.ipynb
+
+        - task_key: extracao_us
+          depends_on:
+            - task_key: setup
+          notebook_task:
+            notebook_path: ./notebooks/01_extracao.ipynb
+            base_parameters:
+              regiao: "us"
+
+        - task_key: extracao_eu
+          depends_on:
+            - task_key: extracao_us
+          notebook_task:
+            notebook_path: ./notebooks/01_extracao.ipynb
+            base_parameters:
+              regiao: "eu"
+
+        - task_key: bronze_us
+          depends_on:
+            - task_key: extracao_us
+          notebook_task:
+            notebook_path: ./notebooks/02_bronze.ipynb
+            base_parameters:
+              regiao: "us"
+
+        - task_key: bronze_eu
+          depends_on:
+            - task_key: extracao_eu
+          notebook_task:
+            notebook_path: ./notebooks/02_bronze.ipynb
+            base_parameters:
+              regiao: "eu"
+
+        - task_key: silver_us
+          depends_on:
+            - task_key: bronze_us
+          notebook_task:
+            notebook_path: ./notebooks/03_silver.ipynb
+            base_parameters:
+              regiao: "us"
+
+        - task_key: silver_eu
+          depends_on:
+            - task_key: bronze_eu
+            - task_key: silver_us
+          notebook_task:
+            notebook_path: ./notebooks/03_silver.ipynb
+            base_parameters:
+              regiao: "eu"
+
+        - task_key: gold
+          depends_on:
+            - task_key: silver_eu
+          notebook_task:
+            notebook_path: ./notebooks/04_gold.ipynb
+
+targets:
+  dev:
+    mode: development
+    default: true
